@@ -1,0 +1,1438 @@
+---
+title: "Riboseq_win"
+author: "john"
+date: "2024-06-05"
+output: html_document
+---
+
+# Riboseq分析流程
+## 加载R包
+```{r}
+library(RiboProfiler)
+library(BioSeqUtils)
+library(Rbowtie2)
+library(Rsubread)
+library(dplyr)
+library(readxl)
+library(ggplot2)
+library(ggrepel)
+library(circlize)
+library(cluster)
+library(dendextend)
+library(ComplexHeatmap)
+library(GGally)
+library(scico)
+library(tidyverse)
+library(RColorBrewer)
+library(DESeq2)
+library(rtracklayer)
+library(dplyr)
+library(rio)
+library(ggplot2)
+library(ggpubr)
+library(tidyverse)
+library(ggExtra)
+library(tidyverse)
+library(ggplot2)
+library(ggpubr)
+library(cowplot)
+library(ggExtra)
+library(rio)
+library(data.table)
+library(DESeq2)
+library(ggplot2)
+library(clusterProfiler)
+library(rio)
+library(org.Mm.eg.db)
+library(ggplot2)
+library(dplyr)
+
+```
+
+## 去接头
+```{r}
+list.files("1.raw-data/","*.gz")
+dir.create("2.trim-data")
+
+
+fq <- list.files(path = "1.raw-data/",pattern = ".gz",full.names = T)
+
+rmd1 <- batch_adpator_remove(fastq_file1 = fq[1:6],
+                             output_dir = "2.trim-data/",
+                             output_name = paste("tmp_",sapply(strsplit(fq[1:6],split = "\\.|/"), "[",3),
+                                                 sep = ""),
+                             fastp_params = list(minReadLength = 20,
+                                                 adapterSequenceRead1 = "AGATCGGAAGAGCACACGTCTGAAC",
+                                                 thread = 20))
+
+# trim bases form left and right
+rmd2 <- batch_adpator_remove(fastq_file1 = list.files("2.trim-data/",pattern = ".gz",
+                                                      full.names = T),
+                             output_dir = "2.trim-data/",
+                             output_name = sapply(strsplit(fq[1:6],split = "\\.|/"), "[",3),
+                             fastp_params = list(trimFrontRead1 = 6,
+                                                 trimTailRead1 = 4,
+                                                 adapterTrimming = FALSE,
+                                                 thread = 16))
+
+# remove tmp
+file.remove(list.files("2.trim-data/",pattern = "^tmp",full.names = T))
+
+
+```
+
+## 构建索引
+```{r}
+# buid index for tRNA and tRNA
+fetch_trRNA_from_NCBI(species = "Mus musculus")
+system("head Mus_musculus_trRNA.fa")
+
+trRNA_index_build(trRNA_file = "Mus_musculus_trRNA.fa",
+                  prefix = "GRCm38_trRNA",
+                  threads = 8)
+
+reference_index_build(reference_file = "Mus_musculus.GRCm38.fasta",
+                      prefix = "GRCm38_ref",
+                      threads = 20)
+
+list.files("0.index-data/",recursive = T)
+
+```
+
+## 去除tRNA和rRNA
+```{r}
+
+dir.create("3.rmtrRNA-data")
+# loop for remove trRNA sequence
+clean_fq <- list.files("2.trim-data/",pattern = ".fastq.gz",full.names = T)
+clean_fq
+
+output_sam <- paste("3.rmtrRNA-data/",sapply(strsplit(clean_fq,split = "\\.|/"), "[",3),
+                    ".sam",sep = "")
+output_sam
+
+rm_trRNAfq <- paste("3.rmtrRNA-data/",sapply(strsplit(clean_fq,split = "\\.|/"), "[",3),
+                    "_rmtrRNA.fq",sep = "")
+
+for (i in 1:6) {
+  i = 1
+  cmdout<-bowtie2(bt2Index = "./0.index-data/rtRNA-index/GRCm38_trRNA",
+                  samOutput = output_sam[i],
+                  seq1=clean_fq[i],
+                  overwrite=TRUE,"--threads 3",paste0("--un ",rm_trRNAfq[i]))
+  cmdout
+}
+```
+
+## 比对到基因组
+```{r}
+#dir.create("4.map-data")
+
+# batch map to genome
+fq_file1 <- list.files("3.rmtrRNA-data/",pattern = "R1.fastq.gz$",full.names = T)
+fq_file2 <- list.files("3.rmtrRNA-data/",pattern = "R2.fastq.gz$",full.names = T)
+output_file <- c("riboinputbfc1","riboinputbfc3",
+                 "riboinputbfk1","riboinputbfk3")
+
+batch_hisat_align(index = "0.index-data/ref-index/GRCm38_ref",
+                  fq_file1 = fq_file1,
+                  fq_file2 = fq_file2,
+                  output_dir = "4.map-data/",
+                  output_file = output_file,
+                  threads = 18,hisat2_params = list(k = 1))
+
+map_info_geome <- list.files("4.map-data/",pattern = "mapinfo.txt",full.names = TRUE)
+
+# barplot
+plot_mapinfo(mapinfo_file = map_info_geome,
+             file_name = sapply(strsplit(map_info_geome,split = "_mapinfo.txt|/"), "[",2))
+
+# table
+plot_mapinfo(mapinfo_file = map_info_geome,
+             file_name = sapply(strsplit(map_info_geome,split = "_mapinfo.txt|/"), "[",2),
+             plot_type = "table")
+
+```
+
+### sam转bam
+```{r}
+# ==============================================================================
+# sam to bam
+# ==============================================================================
+dir.create("4.map-data/bam-data",recursive = TRUE)
+
+# convert sam to bam
+batch_sam2bam(sam_file = paste("4.map-data/",output_file,".sam",sep = ""),
+              bam_file = paste("4.map-data/bam-data/",output_file,sep = ""))
+
+
+```
+
+# 下游分析
+## 质控
+```{r}
+dir.create("5.analysis-data")
+
+setwd("5.analysis-data")
+# ==============================================================================
+# 1_prepare gene annotation file
+# ==============================================================================
+pre_longest_trans_info(gtf_file = "../Mus_musculus.GRCm38.102.gtf",
+                       out_file = "longest_info.txt")
+# ================================ job finished.
+# ==============================================================================
+# 2_prepare Ribo QC data
+# ==============================================================================
+sam_file = list.files("../4.map-data/",pattern = "^ribo.*sam$",full.names = TRUE)
+sam_file
+# [1] "../4.map-data/ribo_700_2h_r2h_rep1.sam" "../4.map-data/ribo_700_2h_r2h_rep2.sam"
+# [3] "../4.map-data/ribo_700_2h_rep1.sam"     "../4.map-data/ribo_700_2h_rep2.sam"
+# [5] "../4.map-data/ribo_nromal_rep1.sam"     "../4.map-data/ribo_nromal_rep2.sam"
+
+sample_name <- sapply(strsplit(list.files("../4.map-data/",pattern = "^ribo.*sam$"),
+                               split = ".sam"), "[",1)
+sample_name
+# [1] "ribo_700_2h_r2h_rep1" "ribo_700_2h_r2h_rep2" "ribo_700_2h_rep1"
+# [4] "ribo_700_2h_rep2"     "ribo_nromal_rep1"     "ribo_nromal_rep2"
+
+# run
+pre_qc_data(longest_trans_file = "longest_info.txt",
+            sam_file = sam_file,
+            out_file = paste(sample_name,".qc.txt",sep = ""),
+            mapping_type = "genome",
+            seq_type = "singleEnd")
+# "Transforming genomic positions into transcriptome positions has been done successfully."
+#
+# load qc data
+qc_df <- load_qc_data()
+
+# QC input files:
+# ribo_700_2h_r2h_rep1.qc.txt
+# ribo_700_2h_r2h_rep2.qc.txt
+# ribo_700_2h_rep1.qc.txt
+# ribo_700_2h_rep2.qc.txt
+# ribo_nromal_rep1.qc.txt
+# ribo_nromal_rep2.qc.txt
+
+# check
+head(qc_df,3)
+#   length framest relst framesp relsp feature counts               sample group
+# 1     30       2  1988       1  -118       3      1 ribo_700_2h_r2h_rep1    NA
+# 2     28       1   988       2 -2060       3      1 ribo_700_2h_r2h_rep1    NA
+# 3     25       1  1042       2  -374       3      1 ribo_700_2h_r2h_rep1    NA
+
+qc_df <- dplyr::filter(qc_df,length <= 45)
+qc_df$length <- factor(qc_df$length)
+qc_df$sample <- factor(qc_df$sample,
+                       levels = c("riboipc1","riboipc2","riboipc3",
+                                  "riboipk1","riboipk2","riboipk3"))
+
+
+# length distribution
+qc_plot(qc_data = qc_df,type = "length",facet_wrap_list = list(ncol = 3))
+
+# length with frame
+qc_plot(qc_data = qc_df,type = "length_frame",facet_wrap_list = list(ncol = 3))
+
+# region features
+qc_plot(qc_data = qc_df,type = "feature",facet_wrap_list = list(ncol = 3))
+
+# all frames
+qc_plot(qc_data = qc_df,type = "frame",facet_wrap_list = list(ncol = 3))
+
+# relative to start/stop site 5x10
+rel_to_start_stop(qc_data = qc_df,type = "relst",
+                  facet_wrap_list = list(ncol = 3,scales = "fixed"))
+
+rel_to_start_stop(qc_data = qc_df,type = "relsp",
+                  facet_wrap_list = list(ncol = 3,scales = "fixed"))
+
+```
+
+## 计算ribo和RNA覆盖度
+```{r}
+
+# ==============================================================================
+# 3_prepare Ribo density and RNA coverage data
+# ==============================================================================
+# calculate Ribo density
+pre_ribo_density_data(sam_file = sam_file,
+                      out_file = paste(sample_name,".density.txt",sep = ""))
+
+# ../4.map-data/ribo_700_2h_r2h_rep1.sam has been processed!
+# ../4.map-data/ribo_700_2h_r2h_rep2.sam has been processed!
+# ../4.map-data/ribo_700_2h_rep1.sam has been processed!
+# ../4.map-data/ribo_700_2h_rep2.sam has been processed!
+# ../4.map-data/ribo_nromal_rep1.sam has been processed!
+# ../4.map-data/ribo_nromal_rep2.sam has been processed!
+# NULL
+
+# calculate RNA coverage
+bam_file_rna = list.files("../4.map-data/bam-data/",pattern = ".*bam$",full.names = TRUE)
+bam_file_rna
+# [1] "../4.map-data/bam-data/rna_700_2h_r2h_rep1.bam" "../4.map-data/bam-data/rna_700_2h_r2h_rep2.bam"
+# [3] "../4.map-data/bam-data/rna_700_2h_rep1.bam"     "../4.map-data/bam-data/rna_700_2h_rep2.bam"
+# [5] "../4.map-data/bam-data/rna_nromal_rep1.bam"     "../4.map-data/bam-data/rna_nromal_rep2.bam"
+
+sample_name_rna <- sapply(strsplit(list.files("../4.map-data/bam-data/",pattern = ".*bam$"),
+                                   split = ".bam"), "[",1)
+sample_name_rna
+# [1] "rna_700_2h_r2h_rep1" "rna_700_2h_r2h_rep2" "rna_700_2h_rep1"     "rna_700_2h_rep2"
+# [5] "rna_nromal_rep1"     "rna_nromal_rep2"
+
+pre_rna_coverage_data(bam_file = bam_file_rna,
+                      out_file = paste(sample_name_rna,".coverage.txt",sep = ""))
+
+# ../4.map-data/bam-data/rna_700_2h_r2h_rep1.bam has been processed!
+# ../4.map-data/bam-data/rna_700_2h_r2h_rep2.bam has been processed!
+# ../4.map-data/bam-data/rna_700_2h_rep1.bam has been processed!
+# ../4.map-data/bam-data/rna_700_2h_rep2.bam has been processed!
+# ../4.map-data/bam-data/rna_nromal_rep1.bam has been processed!
+# ../4.map-data/bam-data/rna_nromal_rep2.bam has been processed!
+
+# ==============================================================================
+# 4_transform genomic coordinate into transcriotomic coordinate
+# ==============================================================================
+pre_gene_trans_density(gene_anno = "longest_info.txt",
+                       density_file = c(paste(sample_name,".density.txt",sep = ""),
+                                        paste(sample_name_rna,".coverage.txt",sep = "")),
+                       out_file = c(paste(sample_name,".trans.txt",sep = ""),
+                                    paste(sample_name_rna,".trans.txt",sep = "")))
+
+# 2.density-data/ribo_700_2h_r2h_rep1.density.txt  has been processed!
+# 2.density-data/ribo_700_2h_r2h_rep2.density.txt  has been processed!
+# ...
+
+```
+
+## 目的基因覆盖度展示
+```{r}
+
+# ==============================================================================
+# 5_load denisty and coverage data for specific gene
+# ==============================================================================
+
+sample_name <- c("riboipc1","riboipc2","riboipc3",
+                  "riboipk1","riboipk2","riboipk3")
+
+sample_name_rna <- c("riboinputc1","riboinputc2","riboinputc3",
+                     "riboinputk1","riboinputk2","riboinputk3")
+                 
+track_df <- load_track_data(ribo_file = paste(sample_name,".trans.txt",sep = ""),
+                            rna_file = paste(sample_name_rna,".trans.txt",sep = ""),
+                            sample_name = paste(rep(c("Control","KO"),each = 3),
+                                                c("_rep1","_rep2","_rep3"),sep = ""),
+                            gene_list = c("Fabp5","Fabp1","Apoa2","Zfp36l1","Gstm1","Gstt1",
+                                          "Gclm","Slc27a2","Fabp4","Scd1","Hmgcs2","Apoa1",
+                                          "Cd36","Acsl4","Acox1","Npc1","Apoe","Nudt19",
+                                          "Fads1","Fads2","Abat"))
+
+# check
+head(track_df,3)
+#   gene_name           trans_id transpos density type     sample
+# 1    Ndufb3 ENSMUST00000027193        1       0 ribo 700_2h_r2h
+# 2    Ndufb3 ENSMUST00000027193        2       0 ribo 700_2h_r2h
+# 3    Ndufb3 ENSMUST00000027193        3       0 ribo 700_2h_r2h
+
+# 6x12
+track_plot(signal_data = track_df,
+           gene_anno = "longest_info.txt",
+           sample_order = c("Control_rep1","Control_rep2","Control_rep3","KO_rep1",
+                            "KO_rep2","KO_rep3"),
+           remove_trans_panel_border = T,
+           range_pos = c(0.75,0.1))
+
+```
+
+## 表达量计数
+```{r}
+
+exp_ip <- featureCounts(files = list.files("./4.map-data/bam-data/",pattern = "riboip.*.bam$",full.names = T),
+                     annot.ext = "./Mus_musculus.GRCm38.102.gtf",
+                     isGTFAnnotationFile = T,
+                     GTF.featureType = "CDS",
+                     GTF.attrType = "gene_id",
+                     GTF.attrType.extra = c("gene_name","gene_biotype"),
+                     isPairedEnd = FALSE,
+                     nthreads = 12)
+
+ip_counts <- exp_ip$counts %>% as.data.frame()
+ip_counts <- data.frame(gene_id = rownames(ip_counts),ip_counts)
+rio::export(ip_counts,"./ip_CDS_counts.txt")
+
+exp_input <- featureCounts(files = list.files("../4.map-data/bam-data/",pattern = "riboinput.*.bam$",full.names = T),
+                        annot.ext = "../Mus_musculus.GRCm38.102.gtf",
+                        isGTFAnnotationFile = T,
+                        GTF.featureType = "exon",
+                        GTF.attrType = "gene_id",
+                        GTF.attrType.extra = c("gene_name","gene_biotype"),
+                        isPairedEnd = TRUE,
+                        nthreads = 12,
+                        countReadPairs = TRUE)
+
+input_counts <- exp_input$counts %>% as.data.frame()
+input_counts <- data.frame(gene_id = rownames(input_counts),input_counts)
+rio::export(input_counts,"./input_counts.txt")
+
+merged_counts <- merge(ip_counts,input_counts,by = "gene_id")
+colnames(merged_counts) <- gsub(colnames(merged_counts),pattern = "\\.bam",replacement = "")
+rio::export(merged_counts,"merged_counts.txt")
+```
+
+## 转换为TPM
+```{r}
+tpm_ip <- count_to_tpm(fc_obj = exp_ip)
+head(tpm_ip[1:3,1:3])
+#              gene_id ribo_700_2h_r2h_rep1.bam ribo_700_2h_r2h_rep2.bam
+# 1 ENSMUSG00000000001                 35.70944                 35.37493
+# 2 ENSMUSG00000000003                  0.00000                  0.00000
+# 3 ENSMUSG00000000028                 11.93136                 11.52324
+
+tpm_input <- count_to_tpm(fc_obj = exp_input)
+head(tpm_input[1:3,1:3])
+
+merged_tpm <- merge(tpm_ip,tpm_input,by = "gene_id")
+rio::export(merged_tpm,"merged_tpm.txt")
+
+```
+
+## ID转换
+```{r}
+# ID转换
+setwd("H:\\data_analysis\\5.analysis-data")
+input_counts <- read.table("./bf_input.txt",header = T,sep = "\t")
+ip_counts <- read.table("./ip_counts.txt",header = T,sep = "\t")
+
+library(org.Mm.eg.db)
+library(dplyr)
+keytypes(org.Mm.eg.db) 
+gene_ids<-AnnotationDbi::select(org.Mm.eg.db, keys=as.character(input_counts$Geneid), 
+                                columns=c("SYMBOL","ENTREZID"), #目标格式
+                                keytype="ENSEMBL") #目前的格式
+gene_ids[is.na(gene_ids)] <- 0
+input_counts <- left_join(input_counts,gene_ids,by = c("Geneid" = "ENSEMBL"))
+input_counts$gene_id <- paste(input_counts$Geneid,input_counts$SYMBOL,sep = "|")
+input_counts$riboinputbfc2.bam <- round((input_counts$riboinputbfc1.bam + input_counts$riboinputbfc3.bam)/2)
+rio::export(input_counts[,c(10,2:7)],"./input_bf_counts.txt")
+
+
+
+ip_counts <- left_join(ip_counts,gene_ids,by = c("gene_id" = "ENSEMBL"))
+ip_counts$gene_id <- paste(ip_counts$gene_id,ip_counts$SYMBOL,sep = "|")
+rio::export(ip_counts[,1:7],"./ip_counts.txt")
+
+```
+
+## 翻译效率TE CDF累积图
+```{r}
+df <- read_xlsx("./5.analysis-data/TE.xlsx",sheet = 11)
+df_cdf <- rbind(data.frame(logfc = df$control_log2TE,category = "Control"),
+                data.frame(logfc = df$treat_log2TE,category = "KO"))
+
+test.result <- wilcox.test(df$control_log2TE, df$treat_log2TE, paired = TRUE, alternative = "two.sided")$p.value
+
+# 绘制CDF图
+ggplot(df_cdf, aes(x=logfc, color=category)) +
+  stat_ecdf(geom = "step", size=1.2) +  # 加粗线条，size 控制线条粗细
+  scale_color_manual(values = c("Control" = "#1C2E60", "KO" = "#BD181D")) +  # 设置自定义颜色
+  theme_classic() +
+  theme(
+    plot.title = element_text(size = 15, face = "bold"),  # 自定义标题字体大小和样式
+    axis.title = element_text(size = 15),  # 自定义轴标题字体大小
+    axis.text = element_text(size = 15),  # 自定义轴文本字体大小
+    legend.title = element_text(size = 15),  # 图例标题
+    legend.text = element_text(size = 15)  # 图例文本
+  ) +
+  labs(title="Cumulative Distribution of Translation Efficiency",
+       x="log2FoldChange (KO/Control)",
+       y="Cumulative Fraction") +
+  xlim(-15, 15) +  # 设置X轴范围
+  annotate("text", x = -12, y = 1, label = sprintf("P < %.1e", test.result), hjust=0.5, vjust=1.5, size=6)  # 添加显著性注释
+
+ggsave("TE_CDF_2rep_all.pdf",width = 9,height = 6)
+
+
+```
+
+## 翻译效率TE CDF累积图v2.0
+```{r}
+library(readxl)
+library(ggplot2)
+library(patchwork)
+
+df <- read_xlsx("./5.analysis-data/TE.xlsx", sheet = 11)
+
+df_cdf <- rbind(
+  data.frame(logfc = df$control_log2TE, category = "Control"),
+  data.frame(logfc = df$treat_log2TE, category = "KO")
+)
+
+test.result <- wilcox.test(df$control_log2TE, df$treat_log2TE, paired = TRUE, alternative = "two.sided")$p.value
+
+# 公共主题设置
+common_theme <- theme_classic() +
+  theme(
+    plot.title = element_blank(),
+    axis.title.y = element_text(size = 15),
+    axis.title.x = element_blank(),
+    axis.text = element_text(size = 13),
+    legend.position = "none"
+  )
+
+# 左图（x < -5）
+p_left <- ggplot(df_cdf, aes(x = logfc, color = category)) +
+  stat_ecdf(geom = "step", size = 1.2) +
+  scale_color_manual(values = c("Control" = "#1C2E60", "KO" = "#BD181D")) +
+  coord_cartesian(xlim = c(-15, -5)) +
+  labs(x = NULL, y = "Cumulative Fraction") +
+  common_theme
+
+# 中图（-5 <= x <= 5）——重点区域
+p_middle <- ggplot(df_cdf, aes(x = logfc, color = category)) +
+  stat_ecdf(geom = "step", size = 1.2) +
+  scale_color_manual(values = c("Control" = "#1C2E60", "KO" = "#BD181D")) +
+  coord_cartesian(xlim = c(-5, 5)) +
+  annotate("text", x = -4.8, y = 1, label = sprintf("P < %.1e", test.result),
+           hjust = 0, vjust = 1.5, size = 5) +
+  labs(x = "log2FoldChange (KO/Control)", y = NULL) +
+  common_theme +
+  theme(legend.position = "right", axis.title.x = element_text(size = 15))
+
+# 右图（x > 5）
+p_right <- ggplot(df_cdf, aes(x = logfc, color = category)) +
+  stat_ecdf(geom = "step", size = 1.2) +
+  scale_color_manual(values = c("Control" = "#1C2E60", "KO" = "#BD181D")) +
+  coord_cartesian(xlim = c(5, 15)) +
+  labs(x = NULL, y = NULL) +
+  common_theme
+
+# 拼接图像：左图：中图：右图，比例为1:2:1
+final_plot <- p_left + p_middle + p_right + plot_layout(widths = c(1, 2, 1))
+
+# 保存
+ggsave("TE_CDF_2rep_all_broken_axis.pdf", final_plot, width = 10, height = 6)
+
+
+```
+
+# 进行CDF展示--拼图
+```{r}
+library(readxl)
+library(ggplot2)
+library(patchwork)
+
+df <- read_xlsx("./5.analysis-data/TE.xlsx", sheet = 11)
+
+df_cdf <- rbind(
+  data.frame(logfc = df$control_log2TE, category = "Control"),
+  data.frame(logfc = df$treat_log2TE, category = "KO")
+)
+
+test.result <- wilcox.test(df$control_log2TE, df$treat_log2TE, paired = TRUE, alternative = "two.sided")$p.value
+
+# 公共图层设置（主要图）
+base_plot <- ggplot(df_cdf, aes(x = logfc, color = category)) +
+  stat_ecdf(geom = "step", size = 1.2) +
+  scale_color_manual(values = c("Control" = "#1C2E60", "KO" = "#BD181D"))
+
+# 左图
+p_left <- base_plot +
+  coord_cartesian(xlim = c(-15, -5), ylim = c(0, 1)) +
+  scale_x_continuous(breaks = c(-15, -10, -5)) +  # 控制x轴刻度密度
+  labs(y = "Cumulative Fraction", x = NULL) +
+  theme_classic() +
+  theme(
+    axis.title = element_text(size = 14),
+    axis.text = element_text(size = 12),
+    legend.position = "none"
+  )
+
+# 中间图（重点显示，不变）
+p_middle <- base_plot +
+  coord_cartesian(xlim = c(-5, 5), ylim = c(0, 1)) +
+  scale_x_continuous(breaks = c(-5, 0, 5)) +
+  annotate("text", x = -4.8, y = 1, label = sprintf("P < %.1e", test.result),
+           hjust = 0, vjust = 1.5, size = 5) +
+  labs(x = "log2FoldChange (KO/Control)", y = NULL) +
+  theme_classic() +
+  theme(
+    axis.title.x = element_text(size = 14),
+    axis.text = element_text(size = 12),
+    axis.ticks.y = element_blank(),
+    axis.text.y = element_blank(),
+    axis.line.y = element_blank(),
+    legend.position = "none"
+  )
+
+# 右图
+p_right <- base_plot +
+  coord_cartesian(xlim = c(5, 15), ylim = c(0, 1)) +
+  scale_x_continuous(breaks = c(5, 10, 15)) +  # 控制x轴刻度密度
+  labs(x = NULL, y = NULL) +
+  theme_classic() +
+  theme(
+    axis.text = element_text(size = 12),
+    axis.ticks.y = element_blank(),
+    axis.text.y = element_blank(),
+    axis.line.y = element_blank(),
+    legend.position = "right"
+  )
+
+
+# 拼接：三图合并，缩小间距，避免空白
+final_plot <- p_left + p_middle + p_right +
+  plot_layout(widths = c(1, 2, 1)) & 
+  theme(plot.margin = margin(0, 0, 0, 0))
+
+# 保存
+# ggsave("TE_CDF_2rep_broken_axis_combined.pdf", final_plot, width = 10, height = 6)
+
+```
+
+
+
+### 筛选显著的进行展示
+```{r}
+df <- read_xlsx("./5.analysis-data/TE.xlsx",sheet = 11) %>% filter(pvalue_final < 0.05)
+df_cdf <- rbind(data.frame(logfc = df$control_log2TE,category = "Control"),
+                data.frame(logfc = df$treat_log2TE,category = "KO"))
+
+# 假设 df_cdf 是你的数据框，包含变量 logfc 和 category
+# 首先执行 Wilcoxon 配对检验，获取 p 值
+test.result <- wilcox.test(df$control_log2TE, df$treat_log2TE, paired = TRUE, alternative = "two.sided")$p.value
+
+# 绘制图表
+ggplot(df_cdf, aes(x=logfc, color=category)) +
+  stat_ecdf(geom = "step", size=1.2) +  # 加粗线条，size 控制线条粗细
+  scale_color_manual(values = c("Control" = "#1C2E60", "KO" = "#BD181D")) +  # 设置自定义颜色
+  theme_classic() +
+  theme(
+    plot.title = element_text(size = 15, face = "bold"),  # 自定义标题字体大小和样式
+    axis.title = element_text(size = 15),  # 自定义轴标题字体大小
+    axis.text = element_text(size = 15),  # 自定义轴文本字体大小
+    legend.title = element_text(size = 15),  # 图例标题
+    legend.text = element_text(size = 15)  # 图例文本
+  ) +
+  labs(title="Cumulative Distribution of Translation Efficiency",
+       x="log2FoldChange (KO/Control)",
+       y="Cumulative Fraction") +
+  xlim(-15, 15) +  # 设置X轴范围
+  annotate("text", x = -12, y = 1, label = sprintf("P < %.1e", test.result), hjust=0.5, vjust=1.5, size=6)  # 添加显著性注释
+
+
+
+ggsave("TE_CDF_2rep_sig.pdf",width = 9,height = 6)
+
+
+```
+
+### 筛选显著的进行展示v2.0
+```{r}
+library(readxl)
+library(ggplot2)
+library(patchwork)
+library(dplyr)
+
+df <- read_xlsx("./5.analysis-data/TE.xlsx",sheet = 11) %>% filter(pvalue_final < 0.05)
+df_cdf <- rbind(data.frame(logfc = df$control_log2TE,category = "Control"),
+                data.frame(logfc = df$treat_log2TE,category = "KO"))
+
+# 假设 df_cdf 是你的数据框，包含变量 logfc 和 category
+# 首先执行 Wilcoxon 配对检验，获取 p 值
+test.result <- wilcox.test(df$control_log2TE, df$treat_log2TE, paired = TRUE, alternative = "two.sided")$p.value
+
+# 公共图层设置（主要图）
+base_plot <- ggplot(df_cdf, aes(x = logfc, color = category)) +
+  stat_ecdf(geom = "step", size = 1.2) +
+  scale_color_manual(values = c("Control" = "#1C2E60", "KO" = "#BD181D"))
+
+# 左图
+p_left <- base_plot +
+  coord_cartesian(xlim = c(-15, -5), ylim = c(0, 1)) +
+  scale_x_continuous(breaks = c(-15, -10, -5)) +  # 控制x轴刻度密度
+  labs(y = "Cumulative Fraction", x = NULL) +
+  theme_classic() +
+  theme(
+    axis.title = element_text(size = 14),
+    axis.text = element_text(size = 12),
+    legend.position = "none"
+  )
+
+# 中间图（重点显示，不变）
+p_middle <- base_plot +
+  coord_cartesian(xlim = c(-4, 4), ylim = c(0, 1)) +
+  scale_x_continuous(breaks = c(-5, 0, 5)) +
+  annotate("text", x = -4.8, y = 1, label = sprintf("P < %.1e", test.result),
+           hjust = 0, vjust = 1.5, size = 5) +
+  labs(x = "log2FoldChange (KO/Control)", y = NULL) +
+  theme_classic() +
+  theme(
+    axis.title.x = element_text(size = 14),
+    axis.text = element_text(size = 12),
+    axis.ticks.y = element_blank(),
+    axis.text.y = element_blank(),
+    axis.line.y = element_blank(),
+    legend.position = "none"
+  )
+
+# 右图
+p_right <- base_plot +
+  coord_cartesian(xlim = c(5, 15), ylim = c(0, 1)) +
+  scale_x_continuous(breaks = c(5, 10, 15)) +  # 控制x轴刻度密度
+  labs(x = NULL, y = NULL) +
+  theme_classic() +
+  theme(
+    axis.text = element_text(size = 12),
+    axis.ticks.y = element_blank(),
+    axis.text.y = element_blank(),
+    axis.line.y = element_blank(),
+    legend.position = "right"
+  )
+
+
+# 拼接：三图合并，缩小间距，避免空白
+final_plot <- p_left + p_middle + p_right +
+  plot_layout(widths = c(0.5, 2, 0.5)) & 
+  theme(plot.margin = margin(0, 0, 0, 0))
+
+# 保存
+ggsave("TE_CDF_2rep_broken_axis_combined.pdf", final_plot, width = 7, height = 5)
+
+
+
+```
+
+## 提取编码基因
+```{r}
+
+# 根据gtf文件提取编码基因
+library(tidyverse)
+library(rtracklayer)
+
+gtf <- import("I:/data/mouse/Mus_musculus.GRCm38.102.gtf")
+gtf <- gtf %>% as.data.frame() %>% dplyr::filter(gene_biotype == "protein_coding") %>% 
+  dplyr::select(c("gene_id","gene_name")) %>% 
+  dplyr::distinct(gene_id,.keep_all = T) %>% 
+  tidyr::unite("gene_id",gene_id,gene_name,sep = "|")
+
+
+ip_count_mRNA <- rio::import("H:/data_analysis/5.analysis-data/ip_counts.txt")
+ip_count_mRNA <- left_join(gtf,ip_count_mRNA,by = "gene_id")
+ip_count_mRNA[is.na(ip_count_mRNA)]=0
+rio::export(ip_count_mRNA,"H:/data_analysis/5.analysis-data/ip_count_mRNA.txt")
+
+
+
+input_count_mRNA <- rio::import("H:/data_analysis/5.analysis-data/input_bf_counts.txt")
+input_count_mRNA <- left_join(gtf,input_count_mRNA,by = "gene_id")
+input_count_mRNA[is.na(input_count_mRNA)]=0
+rio::export(input_count_mRNA,"H:/data_analysis/5.analysis-data/input_count_mRNA.txt")
+
+
+```
+
+## 绘制TE火山图
+```{r}
+
+df <- read_xlsx("./5.analysis-data/TE.xlsx",sheet = 11) %>% as.data.frame() %>% .[,1:14]
+df[is.na(df)] = 0
+colnames(df)
+#[1] "gene_id"         "gene_name"       "mRNA_log2FC"     "RPF_log2FC"      "log2FC_TE_v1"    "pvalue_v1"       "control_log2TE" 
+#[8] "treat_log2TE"    "log2FC_TE_v2"    "pvalue_v2"       "log2FC_TE_final" "pvalue_final"    "pvalue.adjust" 
+#阈值确定：
+cutoff_pvalue = 0.05
+cutoff_log2FoldChange = 1
+#根据阈值添加上下调分组标签：
+df$group <- ifelse(df$pvalue_final < cutoff_pvalue & df$log2FC_TE_final > cutoff_log2FoldChange, "up",
+                   ifelse(df$pvalue_final < cutoff_pvalue & df$log2FC_TE_final < -cutoff_log2FoldChange, "down", "none"))
+head(df)
+
+
+#转换为因子，指定绘图顺序；
+#df$'pvalue' <- df$pvalue #新增-log10p列
+df$group <- factor(df$group, levels = c("up","down","none"))
+
+#自定义颜色：
+mycol <- c("#EB4232","#2E9FDF","#d8d8d8")
+#自定义主题：
+mytheme <- theme_classic() +
+  theme(axis.title = element_text(size = 15),
+        axis.text = element_text(size = 14),
+        legend.text = element_text(size = 14),
+        plot.margin = margin(15,5.5,5.5,5.5))
+
+# table(df$group)
+# up  down  none 
+# 147   432 11896
+  
+up_num <- "N=147"
+down_num <- "N=432"
+
+#ggplot2绘制火山图：
+# x_lim <- c(min(df$log2FC_TE_final)-2, max(df$log2FC_TE_final)+2)
+x_lim <- c(-8.5, 7.5)
+p <- ggplot(data = df, aes(x = log2FC_TE_final, y = -log10(pvalue_final), color = group)) +  #建立映射
+  geom_point(size = 2.2) +  #绘制散点
+  scale_colour_manual(name = "", values = alpha(mycol, 0.7)) +  #自定义散点颜色
+  scale_x_continuous(limits = x_lim,  #设置横坐标刻度
+                     breaks = c(-5, seq(-5, 5, by = 2)),  # 在5处添加横坐标标签
+                     labels = c("-5", as.character(seq(-5, 5, by = 2)))) +
+  scale_y_continuous(expand = expansion(add = c(2, 0)),
+                     limits = c(0, 30),
+                     breaks = c(0, seq(0, 30, by = 5)),  # 在6处添加纵坐标标签
+                     labels = c("0", as.character(seq(0, 30, by = 5)))) +
+  geom_hline(yintercept = -log10(cutoff_pvalue), size = 0.7, color = "black", lty = "dashed") +  #水平阈值线
+  geom_vline(xintercept = c(-cutoff_log2FoldChange, cutoff_log2FoldChange), size = 0.7, color = "black", lty = "dashed") + 
+  annotate("text",x= -6,y= 27,label=down_num,size=8) +
+  annotate("text",x= 6,y= 27,label=up_num,size=8) +
+  mytheme
+
+p
+
+target <- filter(df,gene_name %in% c("Fabp5","Fabp1","Apoa2","Zfp36l1","Gstm1","Gstt1","Gclm","Slc27a2","Fabp4","Scd1","Hmgcs2","Apoa1","Cd36","Acsl4","Acox1","Npc1","Apoe","Nudt19","Fads1","Fads2","Abat")) %>% distinct(gene_name, .keep_all = T)
+
+up <- filter(target,log2FC_TE_final > 0)
+down <- filter(target,log2FC_TE_final < 0)
+
+#个性化调整：对齐目标标签
+p5 <- p +
+  geom_point(data = down,
+             aes(x = log2FC_TE_final, y = -log10(pvalue_final)),
+             color = 'black', size = 4.5, alpha = 0.2) +
+  geom_text_repel(data = down,
+                  aes(x = log2FC_TE_final, y = -log10(pvalue_final), label = gene_name),
+                  seed = 233,
+                  size = 3.5,
+                  color = 'black',
+                  min.segment.length = 0,
+                  max.overlaps = Inf,
+                  segment.linetype = 3,
+                  segment.color = 'black',
+                  segment.alpha = 0.5,
+                  nudge_x = - 8 - down$log2FC_TE_final,  # 修正 nudge_x 的值
+                  nudge_y = 15,  # 增加 y 轴的 nudge 值
+                  direction = "y",
+                  hjust = 0) +
+  labs(x = "log2FC_TE_final", y = "-log10(pvalue)")
+p5
+
+p6 <- p5 +
+  geom_point(data = up,
+             aes(x = log2FC_TE_final, y = -log10(pvalue_final)),
+             color = 'black', size = 4.5, alpha = 0.2) +
+  geom_text_repel(data = up,
+                  aes(x = log2FC_TE_final, y = -log10(pvalue_final), label = gene_name),
+                  seed = 233,
+                  size = 3.5,
+                  color = 'black',
+                  min.segment.length = 0,
+                  max.overlaps = Inf,
+                  segment.linetype = 3,
+                  segment.color = 'black',
+                  segment.alpha = 0.5,
+                  nudge_x = 7.2 - up$log2FC_TE_final,  # 修正 nudge_x 的值
+                  nudge_y = 15,  # 增加 y 轴的 nudge 值
+                  direction = "y",
+                  hjust = 0) +
+  labs(x = "log2FC_TE_final", y = "-log10(pvalue)")
+
+p6
+
+ggsave("volcano_plot_mRNA_2rep.pdf", p6, width = 7, height = 6)
+
+```
+
+# 样品相关性散点图
+```{r}
+
+
+setwd("5.analysis-data")
+
+all_TPM <- rio::import("polyA_deseq2_normalize.txt") %>% as.data.frame()
+#增加一列行之和并筛选行和大于零的
+rownames(all_TPM) <- all_TPM[,1]
+all_TPM <- all_TPM %>% select(-c(geneid))
+all_TPM <- all_TPM[rowSums(all_TPM)>0.5,]
+all_TPM <- all_TPM %>% filter(!rownames(all_TPM) %in% c("Afp","Alb","Hes7"))
+# all_TPM <- apply(all_TPM, 1:2, function(x){x=log(x+1,base=1.1)})
+
+#计算欧氏距离并绘制热图+++使用欧氏距离聚类树
+sampleDist_TPM <- dist(t(all_TPM),method = "manhattan")
+sampleDistMatrix_TPM <- as.matrix(sampleDist_TPM)
+
+#生成聚类树
+pdf("tree_heatmap.pdf",height = 11,width = 13)
+pheatmap::pheatmap(sampleDistMatrix_TPM,clustering_method = "average")
+dev.off()
+
+#调整聚类顺序
+heatmap <- pheatmap::pheatmap(sampleDistMatrix_TPM,clustering_method = "average")
+all_TPM <- as.data.frame(all_TPM) %>%
+  dplyr::select(heatmap$tree_col$order,everything())
+
+#计算样品间相关性
+corr <- cor(all_TPM,method = "pearson")
+
+pdf("./corr_heatmap2.pdf",height = 12,width = 13) #绘制相关性热图
+pheatmap::pheatmap(corr,cluster_cols = F,
+                   cluster_rows = F,
+                   display_numbers = T,
+                   number_format = "%.3f",number_color = "black",fontsize_number = 15,
+                   gaps_row = c(1,2,3),
+                   gaps_col = c(1,2,3),
+                   show_colnames = T) #按照调整好的顺序绘图
+dev.off()
+while(!is.null(dev.list()))
+  
+  #---------------图7-3-1 矩阵散点图(a)单数据系列 ---------------
+lowerFn <- function(data, mapping, method = "loess", ...) {
+  p <- ggplot(data = data, mapping = mapping) +
+    #不展示点，不运行下一句
+    geom_point(size=0.1,colour="black",alpha=0.5)+#colour = "blue") +
+    geom_smooth(method = method, color = "red",size=0.5, ...)+
+    theme(panel.background = element_rect(fill = "white", colour = "grey20"))
+  p
+}
+
+diagFn <- function(data, mapping, method = "loess", ...) {
+  p <- ggplot(data = data, mapping = mapping) +
+    geom_histogram(colour = "black",size=0.1,alpha=0.5)+#)
+    #geom_smooth(method = method, color = "red", ...)+
+    theme(panel.background = element_rect(fill = "white", colour = "grey20"))
+  p
+}
+
+# 修改后的颜色渐变函数
+as.vector(corr) %>% sort()
+get_color_for_corr <- function(corr) {
+  # 创建从蓝色到白色再到红色的颜色渐变
+  colors <- colorRampPalette(rev(brewer.pal(n = 7, name = "RdYlBu")))(100)
+  
+  # 由于你的相关系数值范围是从0.9225675到1，我们需要根据这个范围来调整映射
+  # 首先，我们将相关系数值从0.9225675-1映射到0-1
+  normalized_corr <- (corr - 0.9459407) / (0.9933393 - 0.9459407)
+  
+  # 然后，将这个归一化后的值映射到1到100
+  idx <- round(normalized_corr * 99) + 1
+  
+  return(colors[idx])
+}
+
+
+get_corr_scatter_plot <- function(data,corr,num){
+  p1 <- ggpairs(data,
+                lower = list(continuous = wrap(lowerFn, method = "lm")),
+                diag = list(continuous = wrap(diagFn),"barDiag", colour = "black"),
+                upper = list(continuous = wrap("cor", size = 4,color="black", align_percent = 0.9)))
+  #相关性系数排序
+  corr_num_sort <- as.vector(corr)
+  corr_num_sort <- corr_num_sort[corr_num_sort<1]
+  #
+  p2 = data %>%
+    ggcorr(., method = c("everything", "pearson"),
+           low = get_color_for_corr(min(corr_num_sort)),
+           mid=get_color_for_corr(median(corr_num_sort)),
+           high =get_color_for_corr(max(corr_num_sort)),
+           limits = c(min(corr_num_sort), max(corr_num_sort)),
+           midpoint = median(corr_num_sort),
+           label = TRUE,label_round = 4,label_size = 10)
+  
+  pu = num
+  g2 <- ggplotGrob(p2)
+  colors <- g2$grobs[[6]]$children[[3]]$gp$fill
+  
+  idx <- 1
+  for (k1 in 1:(pu-1)) {
+    for (k2 in (k1+1):pu) {
+      plt <- getPlot(p1,k1,k2) +
+        theme_bw()+theme(panel.background = element_rect(fill=colors[idx],colour = NA),
+                         panel.grid.major = element_blank(),
+                         panel.grid.minor = element_blank(),
+                         plot.background = element_rect(fill=colors[idx],colour = NA))
+      p1 <- putPlot(p1,plt,k1,k2)
+      idx <- idx+1
+    }
+  }
+  library(grid)
+  p1+theme(panel.grid.major = element_blank(),
+           panel.grid.minor = element_blank(),
+           panel.border = element_rect( colour = "black", fill = NA,size=0.25),
+           axis.title=element_text(size=12,face="plain",color="black"),
+           axis.text = element_text(size=12,face="plain",color="black"),
+           strip.text = element_text(size = 12, face = "plain", color = "black"),
+           strip.background = element_rect(fill = "#C4C4C4"))
+}
+
+#绘图
+get_corr_scatter_plot(all_TPM,corr,6)
+ggsave("./corr_scatter4.pdf",height = 11,width = 13)
+ggsave("./corr_scatter4.tiff",height = 11,width = 13,dpi = 600)
+```
+
+# RPF 差异分析
+```{r}
+
+gtf <- rtracklayer::import("../Mus_musculus.GRCm38.102.gtf")
+gtf <- gtf %>% as.data.frame() %>% select(c(gene_id,gene_name,gene_biotype)) %>% 
+  distinct(gene_id,.keep_all = T) %>% filter(gene_biotype == "protein_coding")
+
+count <- rio::import("../ip_count_mRNA.txt") %>% as.data.frame()
+count <- count %>% select(c(1,2,4,6,8,10,12))
+colnames(count) <- c("gene_id","ipc1","ipc2","ipc3","ipk1","ipk2","ipk3")
+
+count_ployA <- left_join(gtf,count,by = "gene_id") %>% distinct(gene_name,.keep_all = T)
+
+
+library(DESeq2)
+library(ggplot2)
+
+df <- count_ployA
+rownames(df) <- df$gene_name
+df<-df[,c(4:9)] %>% as.data.frame()
+
+condition <- factor(c("Control","Control","Control","KO","KO","KO"),levels = c("Control","KO"))
+
+colData <- data.frame(row.names=colnames(df), condition)
+
+dds <- DESeqDataSetFromMatrix(df, DataFrame(condition), design= ~ condition )
+dds <- dds[rowSums(counts(dds)) > 1, ]  
+vsd <- vst(dds, blind=FALSE)
+
+pcaData <- plotPCA(vsd, intgroup=c("condition"), returnData=TRUE)
+percentVar <- round(100 * attr(pcaData, "percentVar"))
+ggplot(pcaData, aes(PC1, PC2, color=condition)) +
+  geom_point(size=3) +
+  xlab(paste0("PC1: ",percentVar[1],"% variance")) +
+  ylab(paste0("PC2: ",percentVar[2],"% variance")) +
+  xlim(-10,10) +
+  ylim(-10,10) +
+  coord_fixed() +
+  theme_test()
+ggsave(filename = "./PCA.pdf",height = 8,width = 8)
+
+
+dds2 <- DESeq(dds)
+pdf("./DispEsts.pdf",height = 8,width = 8)
+plotDispEsts(dds2)
+dev.off()
+
+diff <- results(dds2,contrast = c("condition","KO","Control")) %>%  as.data.frame()
+
+
+diff_KO <- data.frame(gene_name = rownames(diff),diff)
+rio::export(diff_KO,"diff_KO.txt",row.names = F)
+
+normalizeDESeq2 <- as.data.frame(counts(dds2,normalize=T))
+
+normalizeDESeq2 <- cbind(geneid=rownames(normalizeDESeq2),normalizeDESeq2)
+write.table(normalizeDESeq2,file= "./polyA_deseq2_normalize.txt",
+            sep = "\t",row.names = F,col.names = T,quote = F)
+
+getResDiff <- function(x){
+  diff <- subset(x,padj < 0.05 & abs(log2FoldChange)>1) %>% as.data.frame()
+  return(diff)
+}
+diff_KO_sig <- getResDiff(diff_KO)
+rio::export(diff_KO_sig,"diff_KO_sig.txt",row.names = F)
+
+
+```
+
+# 蛋白质谱B/A ratio与核糖体保护片段(正在翻译的核糖体数目)变化相关性
+```{r}
+
+down_ratio <- read_xlsx("./5.analysis-data/TE.xlsx",sheet = 13) %>% as.data.frame()
+
+#增加一列行之和并筛选行和大于零的
+rownames(down_ratio) <- down_ratio[,1]
+down_ratio <- down_ratio %>% select(-c(gene_name))
+
+p <- ggplot(down_ratio,aes(x = rpf_down_ratio,y = BA_ratio)) +
+    geom_point(size = 2,color = 'black',alpha = 1) +
+    xlim(0,1) +
+    ylim(0,1) +
+    xlab("RPF ratio(KO/Control)") +
+    ylab("BA ratio(KO/Control)") +
+    theme_bw() +
+    # 主题细节调整
+    theme(axis.title = element_text(size = 16,face = 'bold',color = 'black'),
+          axis.text = element_text(size = 14,face = 'bold',color = 'black'),
+          axis.ticks.length = unit(0.25,'cm'),
+          axis.ticks = element_line(size = 1),
+          panel.border = element_rect(size = 1.5),
+          panel.grid = element_blank()
+    ) +
+    # 添加回归线
+    geom_smooth(method = 'lm',se = F,color = '#BD181D',size = 1.5) +
+    # 添加相关性系数及p值
+    stat_cor(method = "pearson",digits = 3,size=8,color = 'black')
+  
+  # 添加边际柱形密度图
+  p1 <- ggMarginal(p,type = "densigram",
+                   xparams = list(binwidth = 0.1, fill = "grey",size = .7),
+                   yparams = list(binwidth = 0.1, fill = "grey",size = .7))
+  
+p1
+
+ggsave(filename = "./5.analysis-data/BA_RPF_ratio.pdf",height =  7,width = 8)
+
+
+
+```
+
+## input差异分析
+```{r}
+
+df <- rio::import("./5.analysis-data/input_count_mRNA.txt") %>% as.data.frame()
+df <- df %>% separate(gene_id,into = c("gene_id","gene_name"),sep = "\\|") %>% as.data.frame() %>% 
+  distinct(gene_name,.keep_all = T) %>% as.data.frame()
+
+rownames(df) <- df$gene_name
+df<-df[,c(3,5,6,8)] %>% as.data.frame()
+
+condition <- factor(c("Control","Control","KO","KO"),levels = c("Control","KO"))
+
+colData <- data.frame(row.names=colnames(df), condition)
+
+dds <- DESeqDataSetFromMatrix(df, DataFrame(condition), design= ~ condition )
+dds <- dds[rowSums(counts(dds)) > 1, ]  
+vsd <- vst(dds, blind=FALSE)
+
+pcaData <- plotPCA(vsd, intgroup=c("condition"), returnData=TRUE)
+percentVar <- round(100 * attr(pcaData, "percentVar"))
+ggplot(pcaData, aes(PC1, PC2, color=condition)) +
+  geom_point(size=3) +
+  xlab(paste0("PC1: ",percentVar[1],"% variance")) +
+  ylab(paste0("PC2: ",percentVar[2],"% variance")) +
+  # xlim(-10,10) +
+  # ylim(-10,10) +
+  coord_fixed() +
+  theme_test()
+ggsave(filename = "./RNAseq_PCA.pdf",height = 8,width = 8)
+
+
+dds2 <- DESeq(dds)
+pdf("./RNAseq_DispEsts.pdf",height = 8,width = 8)
+plotDispEsts(dds2)
+dev.off()
+
+diff <- results(dds2,contrast = c("condition","KO","Control")) %>%  as.data.frame()
+
+
+diff_input <- data.frame(gene_name = rownames(diff),diff)
+rio::export(diff_input,"diff_input.txt",row.names = F)
+
+normalizeDESeq2 <- as.data.frame(counts(dds2,normalize=T))
+
+normalizeDESeq2 <- cbind(geneid=rownames(normalizeDESeq2),normalizeDESeq2)
+write.table(normalizeDESeq2,file= "./input_deseq2_normalize.txt",
+            sep = "\t",row.names = F,col.names = T,quote = F)
+
+# getResDiff <- function(x){
+#   diff <- subset(x,padj < 0.05 & abs(log2FoldChange)>1) %>% as.data.frame()
+#   return(diff)
+# }
+# diff_KO_sig <- getResDiff(diff_KO)
+# rio::export(diff_KO_sig,"diff_KO_sig.txt",row.names = F)
+
+
+```
+
+# mRNA和Ribo的TPM相关性
+```{r}
+mRNA <- rio::import("./5.analysis-data/input_deseq2_normalize.txt") %>% as.data.frame()
+ribo <- rio::import("./5.analysis-data/ip_deseq2_normalize.txt") %>% as.data.frame() %>% .[,c(1,2,4,5,7)]
+
+abandance <- merge(mRNA,ribo,by = "geneid")
+
+
+p <- ggplot(abandance,aes(x = log2(riboinputbfc1.bam+1),y = log2(ipc1+1)))+
+  geom_point(size = 0.1,color = 'black',alpha = 1) +
+  xlab("mRNA abundance(TPM)") +
+  ylab("Ribo-seq abundance(TPM)") +
+  xlim(0,18) +
+  # ylim(0,15) +
+  theme_bw() +
+  theme(axis.title = element_text(size = 16,face = 'bold',color = 'black'),
+        axis.text = element_text(size = 14,face = 'bold',color = 'black'),
+        axis.ticks.length = unit(0.25,'cm'),
+        axis.ticks = element_line(size = 1),
+        panel.border = element_rect(size = 1.5),
+        panel.grid = element_blank()
+  ) +
+  # geom_smooth(method = 'lm',se = F,color = '#BD181D',size = 1.5) +
+  stat_cor(method = "pearson",digits = 3,size=6,color = 'black')+
+  labs(title = "mRNA and Ribo TPM abundance correlation",size = 18)
+p
+
+ggsave(filename = "./5.analysis-data/mRNA_Ribo_TPM_cor.pdf",height =  5,width = 6)
+
+
+```
+
+# 9象限图展示mRNA与Ribo-seq变化的关系
+```{r}
+diff_ribo <- read_xlsx("./5.analysis-data/TE.xlsx",sheet = 14) %>% as.data.frame() %>% 
+  select(gene_name,log2FoldChange)
+colnames(diff_ribo) <- c("gene_name","log2FoldChange_ribo")
+
+diff_mrna <- read_xlsx("./5.analysis-data/TE.xlsx",sheet = 15) %>% as.data.frame() %>% 
+  select(gene_name,log2FoldChange)
+colnames(diff_mrna) <- c("gene_name","log2FoldChange_mrna")
+
+diff <- merge(diff_ribo,diff_mrna,by = "gene_name")
+
+target <- filter(diff,gene_name %in% c("Fabp5","Fabp1","Apoa2","Zfp36l1","Gstm1","Gstt1","Gclm","Slc27a2","Fabp4","Scd1","Hmgcs2","Apoa1","Cd36","Acsl4","Acox1","Npc1","Apoe","Nudt19","Fads1","Fads2","Abat")) %>% distinct(gene_name, .keep_all = T)
+
+# 添加变化类型
+diff$change_type <- ifelse((diff$log2FoldChange_mrna > 1 & diff$log2FoldChange_ribo > 1) | (diff$log2FoldChange_mrna < -1 & diff$log2FoldChange_ribo < -1), "Homodirectional changes",
+                           ifelse(abs(diff$log2FoldChange_mrna) > 1 & abs(diff$log2FoldChange_ribo) < 1, 
+                                  "Translational changes",
+                                  ifelse(abs(diff$log2FoldChange_mrna) < 1 & abs(diff$log2FoldChange_ribo) > 1, "Transcriptional changes", ifelse(diff$log2FoldChange_mrna*diff$log2FoldChange_ribo < -1,"Opposite change","none"))))
+
+# 确保 change_type 是因子并设置顺序
+diff$change_type <- factor(diff$change_type, levels = c(
+  "Homodirectional changes",
+  "Translational changes",
+  "Transcriptional changes",
+  "Opposite change",
+  "none"
+))
+
+# 绘制9象限图
+p <- ggplot(diff,aes(x = log2FoldChange_mrna,y = log2FoldChange_ribo,color = change_type))+
+  geom_point(size = 1,alpha = 1) +
+  scale_color_manual("Change type",values = c("Homodirectional changes" = "#8A1B1C",
+                                              "Translational changes" = "#4E69B0",
+                                              "Transcriptional changes" = "#6B8C3C",
+                                              "Opposite change" = "#F9D310",
+                                              "none" = "#323433")) +
+  xlab("mRNA log2FoldChange") +
+  ylab("Ribo-seq log2FoldChange") +
+  xlim(-6,10) +
+  ylim(-5,6) +
+  theme_bw() +
+  theme(axis.title = element_text(size = 16,face = 'bold',color = 'black'),
+        axis.text = element_text(size = 14,face = 'bold',color = 'black'),
+        axis.ticks.length = unit(0.25,'cm'),
+        axis.ticks = element_line(size = 1),
+        panel.border = element_rect(size = 1.5),
+        panel.grid = element_blank()
+  ) +
+  geom_hline(yintercept =c(-1,1), size = 0.7, color = "black", lty = "dashed") +  #水平阈值线
+  geom_vline(xintercept = c(-1,1), size = 0.7, color = "black", lty = "dashed") + 
+  labs(title = "mRNA and Ribo log2FoldChange correlation",size = 18,face = 'bold')
+
+p
+
+
+p5 <- p +
+  geom_point(data = target,
+             aes(x = log2FoldChange_mrna, y = log2FoldChange_ribo),
+             color = 'red', shape = 1, size = 2, alpha = 0.6) +
+  geom_text_repel(data = target,
+                  aes(x = log2FoldChange_mrna, y = log2FoldChange_ribo, label = gene_name),
+                  seed = 233,
+                  size = 3.5,
+                  color = 'black',
+                  min.segment.length = 0,
+                  max.overlaps = Inf,
+                  segment.linetype = 3,
+                  segment.color = 'black',
+                  segment.alpha = 0.5,
+                  nudge_x = 8 + max(target$log2FoldChange_mrna)- target$log2FoldChange_mrna,
+                  nudge_y = 0,  # 增加 y 轴的 nudge 值
+                  direction = "y",
+                  hjust = 0)
+p5
+
+ggsave(filename = "./5.analysis-data/mRNA_Ribo_log2FoldChange_cor.pdf",height =  5,width = 8)
+
+
+
+```
+
+## GO富集分析
+```{r}
+keytypes(org.Mm.eg.db)
+
+data <- read_xlsx("./Ribo-seq.xlsx",sheet = 4) %>% as.data.frame()
+
+data <- data %>% dplyr::filter(pvalue_final < 0.05) %>% dplyr::filter(log2FC_TE_final < 0)
+
+#GO富集分析
+enrich.go <- enrichGO(gene = data$gene_name,  #待富集的基因列表
+                      OrgDb = 'org.Mm.eg.db',
+                      keyType = 'SYMBOL',  #指定给定的基因名称类型，例如这里以 entrze id 为例
+                      ont = 'all',  #GO Ontology，可选 BP、MF、CC，也可以指定 ALL 同时计算 3 者
+                      pAdjustMethod = 'fdr',  #指定 p 值校正方法
+                      pvalueCutoff = 0.05,  #指定 p 值阈值（可指定 1 以输出全部）
+                      qvalueCutoff = 0.2,  #指定 q 值阈值（可指定 1 以输出全部）
+                      readable = FALSE)
+
+result <- enrich.go@result %>% as.data.frame()
+export(result, file = "./tmp/go_enrichment_result.xlsx")
+
+top_enrich_go <- enrich.go@result %>%
+  arrange(p.adjust) %>%
+  slice_head(n = 20) %>%
+  mutate(GeneRatio = as.numeric(sub("/.*", "", GeneRatio)) / as.numeric(sub(".*/", "", GeneRatio)))
+
+# 准备数据，将Description列的文本进行换行处理，限制每行的宽度
+top_enrich_go$Description <- str_wrap(top_enrich_go$Description, width = 70)
+
+# 绘制点图，并添加边框
+p <- ggplot(top_enrich_go, aes(x = GeneRatio, y = reorder(Description, GeneRatio))) +
+  geom_point(aes(size = Count, color = p.adjust), shape = 16) +
+  scale_color_gradient(low = "red", high = "blue", name = "p.adjust") +  # 使用蓝红色渐变
+  scale_size(range = c(3, 10)) +  # 控制点的大小范围
+  labs(title = "Enrichment GO Top20", x = "Gene Ratio", y = "GO Term") +
+  theme_minimal() +  # 使用简洁的主题
+  theme(text = element_text(size = 25),  # 设置文字大小
+        legend.position = "right",  # 调整图例位置
+        panel.border = element_rect(colour = "black", fill = NA, size = 0.05),  # 增加边框粗细
+        panel.grid.major = element_line(size = 0.05, colour = "gray"),  # 主要网格线粗细和颜色
+        panel.grid.minor = element_line(size = 0.05, colour = "gray"),  # 次要网格线粗细和颜色
+        axis.text.y = element_text(size = 12),  # 设置y轴文字大小
+        plot.margin = unit(c(1, 1, 1, 1), "cm"))  # 调整图形边距
+
+p
+
+ggsave(plot = p,"./tmp/sig_gene_enrich_go_top20.pdf",width=25,height=25,units = "cm")
+
+```
+
+## KEGG富集分析
+```{r}
+data <- read_xlsx("./Ribo-seq.xlsx",sheet = 4) %>% as.data.frame()
+
+data <- data %>% dplyr::filter(pvalue_final < 0.05) %>% dplyr::filter(log2FC_TE_final < 0)
+
+gene <- bitr(data$gene_name, fromType = "SYMBOL", toType = "ENTREZID", OrgDb = "org.Mm.eg.db")
+enrich.kegg <- enrichKEGG(gene = gene$ENTREZID,,
+                          organism = "mmu",
+                          keyType = "kegg",
+                          pAdjustMethod = "BH",
+                          pvalueCutoff = 0.05,
+                          qvalueCutoff = 0.2)
+result <- enrich.kegg@result %>% as.data.frame()
+export(result, file = "./tmp/TE_diff_gene_kegg_enrichment.xlsx")
+
+top_enrich_kegg <- enrich.kegg@result %>%
+  arrange(p.adjust) %>%
+  slice_head(n = 10) %>%
+  mutate(GeneRatio = as.numeric(sub("/.*", "", GeneRatio)) / as.numeric(sub(".*/", "", GeneRatio)))
+
+# 准备数据，将Description列的文本进行换行处理，限制每行的宽度
+# top_enrich_kegg$Description <- str_wrap(top_enrich_kegg$Description, width = 40)
+top_enrich_kegg$Description <- gsub(" - Mus musculus \\(house mouse\\)", "", top_enrich_kegg$Description)
+
+# 绘制点图，并添加边框
+p <- ggplot(top_enrich_kegg, aes(x = GeneRatio, y = reorder(Description, GeneRatio))) +
+  geom_point(aes(size = Count, color = p.adjust), shape = 16) +
+  scale_color_gradient(low = "red", high = "blue", name = "p.adjust") +  # 使用蓝红色渐变
+  scale_size(range = c(3, 10)) +  # 控制点的大小范围
+  labs(title = "Enrichment KEGG Top15", x = "Gene Ratio", y = "GO Term") +
+  theme_minimal() +  # 使用简洁的主题
+  theme(text = element_text(size = 20),  # 设置文字大小
+        legend.position = "right",  # 调整图例位置
+        panel.border = element_rect(colour = "black", fill = NA, size = 1),  # 添加黑色边框
+        axis.text.y = element_text(size = 20))  # 设置y轴文字大小
+
+p
+
+ggsave(plot = p,"./tmp/sig_gene_enrich_KEGG.pdf",width=25,height=25,units = "cm")
+
+```
+
+## 蛋白质组与翻译组交集
+```{r}
+translation <- read_xlsx("./5.analysis-data/TE.xlsx",sheet = 11) %>% as.data.frame() %>% .[,c(2,11,12)]
+translation <- translation %>% dplyr::mutate(TE=2^translation$log2FC_TE_final)
+
+translation_sig <- translation %>% dplyr::filter(pvalue_final < 0.05 & log2FC_TE_final < -1)
+
+translation_sig_0.83 <- translation %>% dplyr::filter(pvalue_final < 0.05 & TE < 0.83)
+
+proteome <- read_xlsx("./5.analysis-data/protein.xlsx",sheet = 3) %>% as.data.frame() %>% .[,3:5]
+colnames(proteome) <- c("gene_name","BA_ratio","BA_pvalue")
+
+merge_data <- merge(translation_sig,proteome,by = "gene_name")
+
+rio::export(merge_data, file = "./5.analysis-data/TE_translation_proteome_intersection_1.txt")
+
+merge_data_0.83 <- merge(translation_sig_0.83,proteome,by = "gene_name")
+rio::export(merge_data_0.83, file = "./5.analysis-data/TE_translation_proteome_intersection_0.83.txt")
+
+```
+
+## 蛋白质组与RPF组交集
+```{r}
+RPF <- read_xlsx("./5.analysis-data/TE.xlsx",sheet = 14) %>% as.data.frame() %>% .[,c(1,3,6)]
+RPF <- RPF %>% dplyr::mutate(TE=2^RPF$log2FoldChange)
+
+RPF_sig_0.83 <- RPF %>% dplyr::filter(pvalue < 0.05 & TE < 0.83)
+
+proteome <- read_xlsx("./5.analysis-data/protein.xlsx",sheet = 3) %>% as.data.frame() %>% .[,3:5]
+colnames(proteome) <- c("gene_name","BA_ratio","BA_pvalue")
+
+merge_data <- merge(RPF_sig_0.83,proteome,by = "gene_name")
+
+rio::export(merge_data, file = "./5.analysis-data/TE_RPF_proteome_intersection_0.83.txt")
+
+```
+
+
+## 蛋白质组中与ribo-seq族中均下调的基因
+```{r}
+
+sample_name <- c("riboipc1","riboipc2","riboipc3",
+                  "riboipk1","riboipk2","riboipk3")
+
+# sample_name_rna <- c("riboinputc1","riboinputc2","riboinputc3",
+#                      "riboinputk1","riboinputk2","riboinputk3")
+                
+track_df <- load_track_data(ribo_file = paste(sample_name,".trans.txt",sep = ""),
+                            #rna_file = paste(sample_name_rna,".trans.txt",sep = ""),
+                            sample_name = paste(rep(c("Control","KO"),each = 3),
+                                                c("_rep1","_rep2","_rep3"),sep = ""),
+                            gene_list = c("Cd36","Tjp1","Rbis","Ank2","Pls1","Tab3","Aadac","Slmap",
+                                          "Picalm","Armcx2","Polr3g","Spta1","Usp33","Tmtc3","Slc40a1",
+                                          "Csde1","Msmo1","Ell2","Tfrc","Rps24","Acsl4","Mttp","Cenpk",
+                                          "Haus2","Epb42","Cpd","Adam17","Hectd1","Col4a1","Hmgcs1",
+                                          "Tlcd4","Jmy","Usp25","Fam98a","Glud1","Tpt1","Sdcbp","Itgb1",
+                                          "Map3k1","Arf4","Rhag","Spire1","Rrm1"))
+
+# check
+head(track_df,3)
+#   gene_name           trans_id transpos density type     sample
+# 1    Ndufb3 ENSMUST00000027193        1       0 ribo 700_2h_r2h
+# 2    Ndufb3 ENSMUST00000027193        2       0 ribo 700_2h_r2h
+# 3    Ndufb3 ENSMUST00000027193        3       0 ribo 700_2h_r2h
+
+# 6x12
+track_plot(signal_data = track_df,
+           gene_anno = "longest_info.txt",
+           sample_order = c("Control_rep1","Control_rep2","Control_rep3","KO_rep1",
+                            "KO_rep2","KO_rep3"),
+           remove_trans_panel_border = T,
+           range_pos = c(0.75,0.1))
+
+```
+
+# 计算富集峰中富集的密码子
+```{r}
+library(RiboProfiler)
+
+ribo_bam_to_bw(bam_file = "../3.map-data/eIF5Ad.sorted.genome.bam",
+               output_file = "eIF5Ad_ribo.bw",
+               seq_type = "singleEnd",
+               assignType = "end3",
+               normalization = "rpm",
+               min_length = 28,
+               max_length = 31,
+               offset = "28,29,30,31|-15,-15,-15,-15")
+
+
+```
+
